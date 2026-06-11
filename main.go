@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"image"
@@ -10,6 +11,7 @@ import (
 	"image/png"
 	"math"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -564,12 +566,698 @@ func createLabels(img *image.RGBA, meta *scanMeta, minZ, maxZ float64, decimate 
 	drawShadowText(img, 2, imgH-15, rowLabel, fontFace16)
 }
 
+// --- Signal analysis types and functions ---
+
+type freqStats struct {
+	count       int
+	countActive int
+	sumPower    float64
+	sumPowerSq  float64
+	sumPow3     float64
+	sumPow4     float64
+	maxPower    float64
+	minPower    float64
+}
+
+type signalResult struct {
+	FreqMHz      float64 `json:"freq_mhz"`
+	BandwidthKHz float64 `json:"bandwidth_khz"`
+	PeakDB       float64 `json:"peak_db"`
+	MeanActiveDB float64 `json:"mean_active_db"`
+	NoiseFloorDB float64 `json:"noise_floor_db"`
+	SNRDB        float64 `json:"snr_db"`
+	DutyCyclePct float64 `json:"duty_cycle_pct"`
+	ActiveCount  int     `json:"active_count"`
+	BurstCount   int     `json:"burst_count"`
+	LongestBurst int     `json:"longest_burst"`
+	Pattern      string  `json:"pattern"`
+}
+
+// passAnalyze streams through CSV accumulating per-frequency statistics.
+// Three sub-passes: (1) basic stats, (2) detect overloaded sweeps, (3) count active excluding overloaded.
+func passAnalyze(path string, meta *scanMeta, signalDB float64) ([]freqStats, []float64, error) {
+	nFreqs := len(meta.freqs)
+	nTimes := len(meta.times)
+
+	// Sub-pass 1: compute basic stats (mean, variance, min, max)
+	// Also accumulate per-timestamp power sums for overload detection
+	stats := make([]freqStats, nFreqs)
+	for i := range stats {
+		stats[i].minPower = 999
+		stats[i].maxPower = -999
+	}
+	timeSum := make([]float64, nTimes)
+	timeCount := make([]int, nTimes)
+
+	if err := scanCSVWithTime(path, meta, func(fi, ti int, p float64) {
+		s := &stats[fi]
+		s.count++
+		s.sumPower += p
+		s.sumPowerSq += p * p
+		s.sumPow3 += p * p * p
+		s.sumPow4 += p * p * p * p
+		if p > s.maxPower {
+			s.maxPower = p
+		}
+		if p < s.minPower {
+			s.minPower = p
+		}
+		timeSum[ti] += p
+		timeCount[ti]++
+	}); err != nil {
+		return nil, nil, err
+	}
+
+	// Detect overloaded sweeps: timestamps where mean power is abnormally high
+	timeMeans := make([]float64, nTimes)
+	var validTimeMeans []float64
+	for i := 0; i < nTimes; i++ {
+		if timeCount[i] > 0 {
+			timeMeans[i] = timeSum[i] / float64(timeCount[i])
+			validTimeMeans = append(validTimeMeans, timeMeans[i])
+		}
+	}
+	sort.Float64s(validTimeMeans)
+	medianTimeMean := validTimeMeans[len(validTimeMeans)/2]
+	timeAbsDevs := make([]float64, len(validTimeMeans))
+	for i, m := range validTimeMeans {
+		timeAbsDevs[i] = math.Abs(m - medianTimeMean)
+	}
+	sort.Float64s(timeAbsDevs)
+	timeMAD := timeAbsDevs[len(timeAbsDevs)/2] * 1.4826
+	overloadThreshold := medianTimeMean + 6*timeMAD
+	// Also require at least 2 dB above median to avoid over-filtering
+	if overloadThreshold < medianTimeMean+2.0 {
+		overloadThreshold = medianTimeMean + 2.0
+	}
+
+	overloaded := make([]bool, nTimes)
+	overloadCount := 0
+	for i := 0; i < nTimes; i++ {
+		if timeMeans[i] > overloadThreshold {
+			overloaded[i] = true
+			overloadCount++
+		}
+	}
+	if overloadCount > 0 {
+		fmt.Fprintf(os.Stderr, "analysis: %d overloaded sweeps detected and masked\n", overloadCount)
+	}
+
+	// Compute per-frequency local noise floor from neighboring bins' means,
+	// excluding outlier bins (birdies) that would inflate the noise estimate.
+	localNoise := make([]float64, nFreqs)
+	const windowSize = 50
+	means := make([]float64, nFreqs)
+	for i, s := range stats {
+		if s.count > 0 {
+			means[i] = s.sumPower / float64(s.count)
+		}
+	}
+
+	// Identify birdie-like outlier means: compute global median and MAD of means
+	allMeans := make([]float64, 0, nFreqs)
+	for i, s := range stats {
+		if s.count > 0 {
+			allMeans = append(allMeans, means[i])
+		}
+	}
+	sort.Float64s(allMeans)
+	globalMedianMean := allMeans[len(allMeans)/2]
+	absDevs := make([]float64, len(allMeans))
+	for i, m := range allMeans {
+		absDevs[i] = math.Abs(m - globalMedianMean)
+	}
+	sort.Float64s(absDevs)
+	mad := absDevs[len(absDevs)/2] * 1.4826
+	birdieThreshold := globalMedianMean + 4*mad // bins with mean > this are outliers
+
+	scratch := make([]float64, 0, 2*windowSize+1)
+	for i := 0; i < nFreqs; i++ {
+		lo := i - windowSize
+		if lo < 0 {
+			lo = 0
+		}
+		hi := i + windowSize
+		if hi >= nFreqs {
+			hi = nFreqs - 1
+		}
+		scratch = scratch[:0]
+		for j := lo; j <= hi; j++ {
+			if stats[j].count > 0 && means[j] < birdieThreshold {
+				scratch = append(scratch, means[j])
+			}
+		}
+		if len(scratch) == 0 {
+			// Fallback if all neighbors are outliers
+			scratch = append(scratch, globalMedianMean)
+		}
+		sorted := make([]float64, len(scratch))
+		copy(sorted, scratch)
+		sort.Float64s(sorted)
+		localNoise[i] = sorted[len(sorted)/2]
+	}
+
+	// Sub-pass 2: count active samples using per-frequency thresholds,
+	// excluding overloaded timestamps
+	if err := scanCSVWithTime(path, meta, func(fi, ti int, p float64) {
+		if !overloaded[ti] && p > localNoise[fi]+signalDB {
+			stats[fi].countActive++
+		}
+	}); err != nil {
+		return nil, nil, err
+	}
+
+	return stats, localNoise, nil
+}
+
+// scanCSVWithTime reads the CSV and calls fn for each (freqIndex, timeIndex, power) tuple.
+func scanCSVWithTime(path string, meta *scanMeta, fn func(fi, ti int, p float64)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
+	for scanner.Scan() {
+		ts, low, high, step, powers, ok := parseLine(scanner.Text())
+		if !ok {
+			continue
+		}
+		ti, exists := meta.timeIndex[ts]
+		if !exists {
+			continue
+		}
+		cols := frange(low, high, step)
+		if len(cols) > len(powers) {
+			cols = cols[:len(powers)]
+		}
+		for i, freq := range cols {
+			fi, exists := meta.freqIndex[freq]
+			if !exists || i >= len(powers) {
+				continue
+			}
+			fn(fi, ti, powers[i])
+		}
+	}
+	return scanner.Err()
+}
+
+// passDetail re-reads CSV to extract time series only for candidate frequency indices.
+func passDetail(path string, meta *scanMeta, candidateIndices []int) (map[int][]float64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	nTimes := len(meta.times)
+	candSet := make(map[int]bool, len(candidateIndices))
+	for _, fi := range candidateIndices {
+		candSet[fi] = true
+	}
+
+	series := make(map[int][]float64, len(candidateIndices))
+	for _, fi := range candidateIndices {
+		series[fi] = make([]float64, nTimes)
+	}
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 256*1024), 1024*1024)
+	for scanner.Scan() {
+		ts, low, high, step, powers, ok := parseLine(scanner.Text())
+		if !ok {
+			continue
+		}
+		ti, exists := meta.timeIndex[ts]
+		if !exists {
+			continue
+		}
+		cols := frange(low, high, step)
+		if len(cols) > len(powers) {
+			cols = cols[:len(powers)]
+		}
+		for i, freq := range cols {
+			fi, exists := meta.freqIndex[freq]
+			if !exists || i >= len(powers) || !candSet[fi] {
+				continue
+			}
+			series[fi][ti] = powers[i]
+		}
+	}
+	return series, scanner.Err()
+}
+
+// analyzeSignals runs the full analysis pipeline and returns detected signals.
+func analyzeSignals(path string, meta *scanMeta, signalDB, minDuty, maxDuty float64) ([]signalResult, error) {
+	// Pass: streaming stats with local noise floor
+	fmt.Fprintf(os.Stderr, "analysis pass 1: streaming per-frequency statistics\n")
+	stats, localNoise, err := passAnalyze(path, meta, signalDB)
+	if err != nil {
+		return nil, err
+	}
+
+	// Compute median variance across all frequencies (for birdie exclusion)
+	var allVariances []float64
+	for _, s := range stats {
+		if s.count < 2 {
+			continue
+		}
+		mean := s.sumPower / float64(s.count)
+		variance := s.sumPowerSq/float64(s.count) - mean*mean
+		if variance < 0 {
+			variance = 0
+		}
+		allVariances = append(allVariances, variance)
+	}
+	sort.Float64s(allVariances)
+	medianVariance := 0.0
+	if len(allVariances) > 0 {
+		medianVariance = allVariances[len(allVariances)/2]
+	}
+
+	// Identify candidates using per-frequency local noise
+	var candidateIndices []int
+	for fi, s := range stats {
+		if s.count < 3 {
+			continue
+		}
+		dutyCycle := float64(s.countActive) / float64(s.count)
+		snr := s.maxPower - localNoise[fi]
+
+		if dutyCycle < minDuty || dutyCycle > maxDuty {
+			continue
+		}
+		if snr < signalDB {
+			continue
+		}
+		if s.countActive < 3 {
+			continue
+		}
+
+		// Birdie exclusion: constant signal with elevated mean and low variance
+		mean := s.sumPower / float64(s.count)
+		meanExcess := mean - localNoise[fi]
+		if meanExcess > signalDB*0.5 {
+			variance := s.sumPowerSq/float64(s.count) - mean*mean
+			if variance < medianVariance*2.0 {
+				continue
+			}
+		}
+
+		candidateIndices = append(candidateIndices, fi)
+	}
+
+	// Faint signal recovery: frequencies with high kurtosis (non-Gaussian)
+	// indicating intermittent signal even if below standard threshold.
+	candidateSet := make(map[int]bool, len(candidateIndices))
+	for _, ci := range candidateIndices {
+		candidateSet[ci] = true
+	}
+	for fi, s := range stats {
+		if s.count < 10 || candidateSet[fi] {
+			continue
+		}
+		n := float64(s.count)
+		mean := s.sumPower / n
+		variance := s.sumPowerSq/n - mean*mean
+		if variance <= 0 {
+			continue
+		}
+		// Excess kurtosis from raw moments:
+		// E[(X-mu)^4] = m4 - 4*mu*m3 + 6*mu^2*m2 - 3*mu^4
+		m2 := s.sumPowerSq / n
+		m3 := s.sumPow3 / n
+		m4 := s.sumPow4 / n
+		cm4 := m4 - 4*mean*m3 + 6*mean*mean*m2 - 3*mean*mean*mean*mean
+		kurtosis := cm4/(variance*variance) - 3.0
+
+		peakExcess := s.maxPower - localNoise[fi]
+		dutyCycle := float64(s.countActive) / float64(s.count)
+		if kurtosis > 4.0 && peakExcess > signalDB*0.75 && s.countActive >= 1 &&
+			dutyCycle >= minDuty && dutyCycle <= maxDuty {
+			candidateIndices = append(candidateIndices, fi)
+		}
+	}
+
+	if len(candidateIndices) == 0 {
+		fmt.Fprintf(os.Stderr, "analysis: no candidate signals found\n")
+		return nil, nil
+	}
+
+	sort.Ints(candidateIndices)
+	// Deduplicate
+	deduped := candidateIndices[:1]
+	for _, ci := range candidateIndices[1:] {
+		if ci != deduped[len(deduped)-1] {
+			deduped = append(deduped, ci)
+		}
+	}
+	candidateIndices = deduped
+
+	fmt.Fprintf(os.Stderr, "analysis: %d candidate frequency bins before merging\n", len(candidateIndices))
+
+	// Merge adjacent bins into signal clusters BEFORE the detail pass
+	// to reduce memory: only extract time series for peak bins (~100s, not ~1000s)
+	type cluster struct {
+		indices []int
+	}
+	var clusters []cluster
+	mergeGap := int(12500 / meta.step) // ~12.5 kHz
+	if mergeGap < 3 {
+		mergeGap = 3
+	}
+	cur := cluster{indices: []int{candidateIndices[0]}}
+	for i := 1; i < len(candidateIndices); i++ {
+		if candidateIndices[i]-candidateIndices[i-1] <= mergeGap {
+			cur.indices = append(cur.indices, candidateIndices[i])
+		} else {
+			clusters = append(clusters, cur)
+			cur = cluster{indices: []int{candidateIndices[i]}}
+		}
+	}
+	clusters = append(clusters, cur)
+
+	// For wide clusters (>50 kHz), trim to just the peak region (±10 bins around peak)
+	const maxBandwidthHz = 50000
+	var trimmed []cluster
+	for _, cl := range clusters {
+		bw := meta.freqs[cl.indices[len(cl.indices)-1]] - meta.freqs[cl.indices[0]] + meta.step
+		if bw <= maxBandwidthHz {
+			trimmed = append(trimmed, cl)
+		} else {
+			bestIdx := 0
+			bestPeak := stats[cl.indices[0]].maxPower
+			for j, fi := range cl.indices {
+				if stats[fi].maxPower > bestPeak {
+					bestPeak = stats[fi].maxPower
+					bestIdx = j
+				}
+			}
+			lo := bestIdx - 10
+			if lo < 0 {
+				lo = 0
+			}
+			hi := bestIdx + 10
+			if hi >= len(cl.indices) {
+				hi = len(cl.indices) - 1
+			}
+			trimmed = append(trimmed, cluster{indices: cl.indices[lo : hi+1]})
+		}
+	}
+	clusters = trimmed
+
+	// Collect only the peak bin from each cluster for the detail pass
+	detailIndices := make([]int, 0, len(clusters))
+	for _, cl := range clusters {
+		bestFi := cl.indices[0]
+		bestPeak := stats[bestFi].maxPower
+		for _, fi := range cl.indices[1:] {
+			if stats[fi].maxPower > bestPeak {
+				bestPeak = stats[fi].maxPower
+				bestFi = fi
+			}
+		}
+		detailIndices = append(detailIndices, bestFi)
+	}
+
+	fmt.Fprintf(os.Stderr, "analysis: %d signal clusters, extracting %d time series\n", len(clusters), len(detailIndices))
+
+	// Temporal detail pass — only peak bins, not all candidates
+	series, err := passDetail(path, meta, detailIndices)
+	if err != nil {
+		return nil, err
+	}
+
+	// Analyze each cluster
+	nTimes := len(meta.times)
+	var results []signalResult
+	for _, cl := range clusters {
+		// Find the dominant bin (highest peak)
+		bestFi := cl.indices[0]
+		bestPeak := stats[bestFi].maxPower
+		for _, fi := range cl.indices[1:] {
+			if stats[fi].maxPower > bestPeak {
+				bestPeak = stats[fi].maxPower
+				bestFi = fi
+			}
+		}
+
+		s := stats[bestFi]
+		nf := localNoise[bestFi]
+
+		// Mean active power
+		meanActive := nf
+		if s.countActive > 0 {
+			ts := series[bestFi]
+			activeThresh := nf + signalDB
+			sumActive := 0.0
+			countActive := 0
+			for _, p := range ts {
+				if p > activeThresh {
+					sumActive += p
+					countActive++
+				}
+			}
+			if countActive > 0 {
+				meanActive = sumActive / float64(countActive)
+			}
+		}
+
+		// Burst analysis on the dominant bin
+		ts := series[bestFi]
+		activeThresh := nf + signalDB
+		active := make([]bool, nTimes)
+		for i, p := range ts {
+			active[i] = p > activeThresh
+		}
+
+		// Merge small gaps (≤3 inactive samples) into bursts
+		burstVec := make([]bool, nTimes)
+		copy(burstVec, active)
+		for i := 0; i < nTimes; i++ {
+			if !burstVec[i] {
+				// Look for gap ≤3 between two active regions
+				gapEnd := i
+				for gapEnd < nTimes && !burstVec[gapEnd] {
+					gapEnd++
+				}
+				gapLen := gapEnd - i
+				if gapLen <= 3 && i > 0 && burstVec[i-1] && gapEnd < nTimes {
+					for j := i; j < gapEnd; j++ {
+						burstVec[j] = true
+					}
+				}
+				i = gapEnd - 1
+			}
+		}
+
+		// Count bursts and find longest
+		burstCount := 0
+		longestBurst := 0
+		inBurst := false
+		curLen := 0
+		for _, b := range burstVec {
+			if b {
+				if !inBurst {
+					burstCount++
+					inBurst = true
+					curLen = 0
+				}
+				curLen++
+				if curLen > longestBurst {
+					longestBurst = curLen
+				}
+			} else {
+				inBurst = false
+			}
+		}
+
+		// Pattern classification
+		dutyCycle := float64(s.countActive) / float64(s.count)
+		pattern := classifyPattern(active, burstVec, burstCount, dutyCycle, nTimes)
+
+		// Check if this is a faint signal
+		if s.maxPower-nf < signalDB && s.countActive < 3 {
+			pattern += "(faint)"
+		}
+
+		// Center frequency (power-weighted centroid of cluster)
+		centerFreq := 0.0
+		totalWeight := 0.0
+		for _, fi := range cl.indices {
+			w := stats[fi].maxPower - localNoise[fi]
+			if w < 0 {
+				w = 0.01
+			}
+			centerFreq += meta.freqs[fi] * w
+			totalWeight += w
+		}
+		if totalWeight > 0 {
+			centerFreq /= totalWeight
+		} else {
+			centerFreq = meta.freqs[bestFi]
+		}
+
+		// Bandwidth
+		bwHz := 0.0
+		if len(cl.indices) > 1 {
+			bwHz = meta.freqs[cl.indices[len(cl.indices)-1]] - meta.freqs[cl.indices[0]] + meta.step
+		} else {
+			bwHz = meta.step
+		}
+
+		results = append(results, signalResult{
+			FreqMHz:      math.Round(centerFreq/1e6*1000) / 1000,
+			BandwidthKHz: math.Round(bwHz/1e3*10) / 10,
+			PeakDB:       math.Round(s.maxPower*10) / 10,
+			MeanActiveDB: math.Round(meanActive*10) / 10,
+			NoiseFloorDB: math.Round(nf*10) / 10,
+			SNRDB:        math.Round((s.maxPower-nf)*10) / 10,
+			DutyCyclePct: math.Round(dutyCycle*1000) / 10,
+			ActiveCount:  s.countActive,
+			BurstCount:   burstCount,
+			LongestBurst: longestBurst,
+			Pattern:      pattern,
+		})
+	}
+
+	// Filter results by duty cycle bounds (safety net for cluster peak mismatch)
+	minDutyPct := minDuty * 100
+	maxDutyPct := maxDuty * 100
+	filtered := results[:0]
+	for _, r := range results {
+		if r.DutyCyclePct >= minDutyPct && r.DutyCyclePct <= maxDutyPct {
+			filtered = append(filtered, r)
+		}
+	}
+	results = filtered
+
+	// Sort by SNR descending
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].SNRDB > results[j].SNRDB
+	})
+
+	return results, nil
+}
+
+func classifyPattern(active, burstVec []bool, burstCount int, dutyCycle float64, nTimes int) string {
+	if burstCount == 0 {
+		return "none"
+	}
+	if burstCount == 1 && dutyCycle > 0.6 {
+		return "continuous"
+	}
+
+	// Bookend detection: compare activity in outer quartiles vs middle
+	q := nTimes / 4
+	outerActive := 0
+	outerTotal := 0
+	middleActive := 0
+	middleTotal := 0
+	for i := 0; i < nTimes; i++ {
+		if i < q || i >= 3*q {
+			outerTotal++
+			if active[i] {
+				outerActive++
+			}
+		} else {
+			middleTotal++
+			if active[i] {
+				middleActive++
+			}
+		}
+	}
+	if outerTotal > 0 && middleTotal > 0 {
+		outerDuty := float64(outerActive) / float64(outerTotal)
+		middleDuty := float64(middleActive) / float64(middleTotal)
+		if outerDuty > 0.05 && (middleDuty < 0.01 || outerDuty/middleDuty > 3) {
+			return "bookend"
+		}
+	}
+
+	if burstCount < 2 {
+		return "sparse"
+	}
+
+	// Periodicity: check coefficient of variation of inter-burst gaps
+	var gaps []int
+	inBurst := false
+	gapLen := 0
+	for _, b := range burstVec {
+		if b {
+			if !inBurst && gapLen > 0 {
+				gaps = append(gaps, gapLen)
+			}
+			inBurst = true
+			gapLen = 0
+		} else {
+			inBurst = false
+			gapLen++
+		}
+	}
+
+	if len(gaps) >= 2 {
+		sumG := 0.0
+		for _, g := range gaps {
+			sumG += float64(g)
+		}
+		meanG := sumG / float64(len(gaps))
+		sumSq := 0.0
+		for _, g := range gaps {
+			d := float64(g) - meanG
+			sumSq += d * d
+		}
+		stdG := math.Sqrt(sumSq / float64(len(gaps)))
+		if meanG > 0 && stdG/meanG < 0.5 {
+			return "periodic"
+		}
+	}
+
+	return "sporadic"
+}
+
+func writeSignalsCSV(path string, results []signalResult) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	w := bufio.NewWriter(f)
+	fmt.Fprintln(w, "freq_mhz,bandwidth_khz,peak_db,mean_active_db,noise_floor_db,snr_db,duty_cycle_pct,active_count,burst_count,longest_burst,pattern")
+	for _, r := range results {
+		fmt.Fprintf(w, "%.3f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d,%d,%s\n",
+			r.FreqMHz, r.BandwidthKHz, r.PeakDB, r.MeanActiveDB,
+			r.NoiseFloorDB, r.SNRDB, r.DutyCyclePct,
+			r.ActiveCount, r.BurstCount, r.LongestBurst, r.Pattern)
+	}
+	return w.Flush()
+}
+
+func writeSignalsJSON(path string, results []signalResult) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	return enc.Encode(results)
+}
+
 func main() {
 	dbMin := flag.Float64("min", 0, "minimum dB (auto if not set)")
 	dbMax := flag.Float64("max", 0, "maximum dB (auto if not set)")
 	palName := flag.String("palette", "default", "color palette: default, charolastra, twente")
 	outPath := flag.String("o", "", "output PNG path (default: input with .png)")
 	decimate := flag.Int("decimate", 1, "average every N sweeps into one row")
+	analyze := flag.Bool("analyze", false, "detect interesting signals and write -signals.csv and -signals.json")
+	signalDBFlag := flag.Float64("signal-db", 6.0, "dB above noise floor to consider a sample active")
+	minDutyFlag := flag.Float64("min-duty", 0.02, "minimum duty cycle for candidate signals")
+	maxDutyFlag := flag.Float64("max-duty", 0.75, "maximum duty cycle (above this looks like a birdie)")
 	flag.Parse()
 
 	if flag.NArg() < 1 {
@@ -599,6 +1287,38 @@ func main() {
 	}
 
 	fmt.Fprintf(os.Stderr, "x: %d, y: %d, dB: %.1f to %.1f\n", len(meta.freqs), len(meta.times), minZ, maxZ)
+
+	if *analyze {
+		results, err := analyzeSignals(inPath, meta, *signalDBFlag, *minDutyFlag, *maxDutyFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "analysis error: %v\n", err)
+			os.Exit(1)
+		}
+		if len(results) > 0 {
+			stem := strings.TrimSuffix(inPath, ".csv")
+			csvPath := stem + "-signals.csv"
+			jsonPath := stem + "-signals.json"
+			if err := writeSignalsCSV(csvPath, results); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing %s: %v\n", csvPath, err)
+			} else {
+				fmt.Fprintf(os.Stderr, "wrote %s (%d signals)\n", csvPath, len(results))
+			}
+			if err := writeSignalsJSON(jsonPath, results); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing %s: %v\n", jsonPath, err)
+			} else {
+				fmt.Fprintf(os.Stderr, "wrote %s\n", jsonPath)
+			}
+			for _, r := range results {
+				fmt.Fprintf(os.Stderr, "  %.3f MHz  SNR %.1f dB  duty %.1f%%  bursts %d  pattern: %s\n",
+					r.FreqMHz, r.SNRDB, r.DutyCyclePct, r.BurstCount, r.Pattern)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "analysis: no signals detected\n")
+		}
+	}
+
+	// Free analysis memory before allocating the heatmap image
+	runtime.GC()
 
 	var pal palette
 	switch *palName {
